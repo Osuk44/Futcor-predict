@@ -825,6 +825,10 @@ func (f *FyneUI) getPlayersForTeam(team *models.Team) ([]downloader.PlayerXG90, 
 	}
 
 	opts, ok := leagueConfigs[key]
+	if !ok || opts.LeagueID <= 0 {
+		return nil, fmt.Errorf("LeagueID no configurado para %s", key)
+	}
+
 	f.playersMu.RLock()
 	cached, exists := f.playersCache[key]
 
