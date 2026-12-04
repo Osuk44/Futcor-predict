@@ -32,8 +32,9 @@ type Team struct {
 	Competition string
 
 	// Datos de corners (de CSVs específicos)
-	HomeCorners *CornerStats
-	AwayCorners *CornerStats
+	HomeCorners    *CornerStats
+	AwayCorners    *CornerStats
+	OverallCorners *CornerStats
 
 	// Datos de BTTS (de Footiqo)
 	BTTS1H      float64 // BTTS primera parte
@@ -526,72 +527,64 @@ func (p *Predictor) LoadTeamsFromCSV(filename string) error {
 	return nil
 }
 
-// CalculateCornerExpectation calcula corners esperados cruzando ataque y defensa rival (estilo Dixon-Coles)
+// CalculateCornerExpectation calcula corners esperados priorizando Overall (si >= 3 partidos),
+// aplicando localía/visita, factor de dominancia por xG y distribución Binomial Negativa/Poisson.
 func (p *Predictor) CalculateCornerExpectation(home, away *Team) *CornerPrediction {
 	if home == nil || away == nil {
 		return &CornerPrediction{Distribution: make(map[int]float64)}
 	}
 
-	// Factor de estilo centrado en 1.0 para no inflar promedios que ya reflejan el estilo del equipo
-	getStyleFactor := func(style string) float64 {
-		factors := map[string]float64{
-			"BANDA":    1.06,
-			"WINGPLAY": 1.05,
-			"MIXTO":    1.00,
-			"CENTRO":   0.94,
+	getCornerProfile := func(t *Team, isHome bool) (taken, conceded float64, needsVenueFactor bool) {
+		if t.OverallCorners != nil && t.OverallCorners.MatchesPlayed >= 3 &&
+			(t.OverallCorners.AvgCornersTaken > 0 || t.OverallCorners.AvgCornersConceded > 0) {
+			return t.OverallCorners.AvgCornersTaken, t.OverallCorners.AvgCornersConceded, true
 		}
-		if val, ok := factors[strings.ToUpper(strings.TrimSpace(style))]; ok {
-			return val
+		if isHome && t.HomeCorners != nil &&
+			(t.HomeCorners.AvgCornersTaken > 0 || t.HomeCorners.AvgCornersConceded > 0) {
+			return t.HomeCorners.AvgCornersTaken, t.HomeCorners.AvgCornersConceded, false
 		}
-		return 1.0
+		if !isHome && t.AwayCorners != nil &&
+			(t.AwayCorners.AvgCornersTaken > 0 || t.AwayCorners.AvgCornersConceded > 0) {
+			return t.AwayCorners.AvgCornersTaken, t.AwayCorners.AvgCornersConceded, false
+		}
+		return t.AvgCornersFor, t.AvgCornersAgainst, true
 	}
 
-	homeStyleFactor := getStyleFactor(home.Style)
-	awayStyleFactor := getStyleFactor(away.Style)
+	homeTaken, homeConceded, homeNeedsVenue := getCornerProfile(home, true)
+	awayTaken, awayConceded, awayNeedsVenue := getCornerProfile(away, false)
 
-	strengthFactor := clampFloat(1.0+(home.PowerRating-away.PowerRating)/150.0, 0.82, 1.22)
-
-	// Base ofensiva (preferir datos local/visitante de Footiqo si existen)
-	homeTaken := home.AvgCornersFor * 1.05
-	if home.HomeCorners != nil && home.HomeCorners.AvgCornersTaken > 0 {
-		homeTaken = home.HomeCorners.AvgCornersTaken
-	}
-	awayTaken := away.AvgCornersFor * 0.95
-	if away.AwayCorners != nil && away.AwayCorners.AvgCornersTaken > 0 {
-		awayTaken = away.AwayCorners.AvgCornersTaken
-	}
-
-	// Base defensiva (corners concedidos por el rival, si existen)
-	awayConceded := away.AvgCornersAgainst * 0.95
-	if away.AwayCorners != nil && away.AwayCorners.AvgCornersConceded > 0 {
-		awayConceded = away.AwayCorners.AvgCornersConceded
-	}
-	homeConceded := home.AvgCornersAgainst * 1.05
-	if home.HomeCorners != nil && home.HomeCorners.AvgCornersConceded > 0 {
-		homeConceded = home.HomeCorners.AvgCornersConceded
-	}
-
-	// Cruce equilibrado 50/50 entre ataque propio y concesión del rival
+	// 2. Base: (AvgTaken + RivalAvgConceded) / 2.0
 	homeExpected := homeTaken
-	if awayConceded > 0 {
-		if homeTaken > 0 {
-			homeExpected = 0.5*homeTaken + 0.5*awayConceded
-		} else {
-			homeExpected = awayConceded
-		}
+	if homeTaken > 0 && awayConceded > 0 {
+		homeExpected = (homeTaken + awayConceded) / 2.0
+	} else if awayConceded > 0 {
+		homeExpected = awayConceded
 	}
 
 	awayExpected := awayTaken
-	if homeConceded > 0 {
-		if awayTaken > 0 {
-			awayExpected = 0.5*awayTaken + 0.5*homeConceded
-		} else {
-			awayExpected = homeConceded
-		}
+	if awayTaken > 0 && homeConceded > 0 {
+		awayExpected = (awayTaken + homeConceded) / 2.0
+	} else if homeConceded > 0 {
+		awayExpected = homeConceded
 	}
 
-	homeExpected *= homeStyleFactor * strengthFactor
-	awayExpected *= awayStyleFactor * (1.0 / strengthFactor)
+	// 3. Factor de localía/visita solo si se usó Overall o fallback neutro (evita doble conteo en Brasil/México)
+	if homeNeedsVenue {
+		homeExpected *= 1.08
+	}
+	if awayNeedsVenue {
+		awayExpected *= 0.92
+	}
+	// 4. Factor de Dominancia por xG
+	homeXG, awayXG := p.getExpectedGoals(home, away)
+	dominance := homeXG - awayXG
+	if dominance > 0.8 {
+		homeExpected *= 1.15
+		awayExpected *= 0.70
+	} else if dominance < -0.8 {
+		awayExpected *= 1.15
+		homeExpected *= 0.70
+	}
 
 	if homeExpected < 0 {
 		homeExpected = 0
@@ -602,23 +595,9 @@ func (p *Predictor) CalculateCornerExpectation(home, away *Team) *CornerPredicti
 
 	totalExpected := homeExpected + awayExpected
 
-	// Varianzas escaladas manteniendo el índice de dispersión (Fano = Var / Media)
-	calcCornerVar := func(t *Team, expected float64) float64 {
-		if expected <= 0 {
-			return 0
-		}
-		if t.CornerVariance > 0 {
-			if t.AvgCornersFor > 0 {
-				fano := clampFloat(t.CornerVariance/t.AvgCornersFor, 1.05, 4.0)
-				return expected * fano
-			}
-			return t.CornerVariance
-		}
-		return expected * 1.75
-	}
-
-	homeVar := calcCornerVar(home, homeExpected)
-	awayVar := calcCornerVar(away, awayExpected)
+	// 5. Varianza (mean * 1.8) y distribución Binomial Negativa (fallback Poisson)
+	homeVar := homeExpected * 1.8
+	awayVar := awayExpected * 1.8
 	totalVariance := homeVar + awayVar
 	if totalVariance < 0 {
 		totalVariance = 0
@@ -628,7 +607,6 @@ func (p *Predictor) CalculateCornerExpectation(home, away *Team) *CornerPredicti
 	var over75, over85, over95, over105 float64
 
 	if totalExpected > 0 {
-		// Horizonte amplio para evitar truncamiento de cola derecha
 		maxCorners := int(math.Ceil(totalExpected + 6.0*math.Sqrt(math.Max(totalVariance, totalExpected))))
 		if maxCorners < 40 {
 			maxCorners = 40
@@ -661,7 +639,6 @@ func (p *Predictor) CalculateCornerExpectation(home, away *Team) *CornerPredicti
 			massSum += prob
 		}
 
-		// Calcular CDF exacta sobre PMF normalizada para no perder masa en OverX
 		if massSum > 0 {
 			var cdf7, cdf8, cdf9, cdf10 float64
 			for total := 0; total <= maxCorners; total++ {
@@ -1619,11 +1596,11 @@ func (p *Predictor) LoadWDLData(wdlFile string, location string) error {
 	return nil
 }
 
-// LoadCornersData carga estadísticas de corners desde CSV
+// LoadCornersData carga estadísticas de corners desde CSV de Footiqo (home, away u overall)
 func (p *Predictor) LoadCornersData(filename string, location string) error {
 	file, err := os.Open(filename)
 	if err != nil {
-		return err
+		return fmt.Errorf("error abriendo archivo de corners %s: %w", filename, err)
 	}
 	defer file.Close()
 
@@ -1631,15 +1608,18 @@ func (p *Predictor) LoadCornersData(filename string, location string) error {
 	reader.FieldsPerRecord = -1
 	records, err := reader.ReadAll()
 	if err != nil {
-		return err
+		return fmt.Errorf("error leyendo CSV de corners %s: %w", filename, err)
 	}
-	if len(records) <= 1 {
+	if len(records) < 2 {
 		return nil
 	}
 
 	headers := mapHeaders(records[0])
 	headerCount := len(records[0])
 	normLoc := strings.ToLower(strings.TrimSpace(location))
+	if normLoc != "home" && normLoc != "away" && normLoc != "overall" {
+		return fmt.Errorf("ubicación de corners no soportada: %q", location)
+	}
 
 	thresholds := []float64{7.5, 8.5, 9.5, 10.5}
 	overKeys := [][]string{
@@ -1704,14 +1684,25 @@ func (p *Predictor) LoadCornersData(filename string, location string) error {
 		}
 
 		var stats *CornerStats
-		if normLoc == "home" && team.HomeCorners != nil {
+		switch normLoc {
+		case "home":
 			stats = team.HomeCorners
-		} else if normLoc != "home" && team.AwayCorners != nil {
+		case "away":
 			stats = team.AwayCorners
-		} else {
+		case "overall":
+			stats = team.OverallCorners
+		}
+		if stats == nil {
 			stats = &CornerStats{
 				OverPercent:  make(map[float64]float64),
 				UnderPercent: make(map[float64]float64),
+			}
+		} else {
+			if stats.OverPercent == nil {
+				stats.OverPercent = make(map[float64]float64)
+			}
+			if stats.UnderPercent == nil {
+				stats.UnderPercent = make(map[float64]float64)
 			}
 		}
 
@@ -1761,10 +1752,13 @@ func (p *Predictor) LoadCornersData(filename string, location string) error {
 			continue
 		}
 
-		if normLoc == "home" {
+		switch normLoc {
+		case "home":
 			team.HomeCorners = stats
-		} else {
+		case "away":
 			team.AwayCorners = stats
+		case "overall":
+			team.OverallCorners = stats
 		}
 	}
 	return nil

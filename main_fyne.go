@@ -99,6 +99,8 @@ func loadAllStats(predictor *models.Predictor, dataDir string) {
 			predictor.LoadCornersData(filepath.Join(dataDir, fmt.Sprintf("team_Corners_FT_Home_%s.csv", liga)), "home"))
 		logIfUnexpectedErr("Corners Away "+liga,
 			predictor.LoadCornersData(filepath.Join(dataDir, fmt.Sprintf("team_Corners_FT_Away_%s.csv", liga)), "away"))
+		overallCornerPath := filepath.Join(dataDir, fmt.Sprintf("team_Corners_FT_Overall_%s.csv", liga))
+		_ = predictor.LoadCornersData(overallCornerPath, "overall")
 	}
 }
 

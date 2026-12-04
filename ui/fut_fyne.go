@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"futcor_predict/downloader"
 	"futcor_predict/models"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,8 +79,10 @@ type FyneUI struct {
 	calcCancel context.CancelFunc
 	calcMu     sync.Mutex
 
-	cache   *predictionCache
-	cacheMu sync.RWMutex
+	cache        *predictionCache
+	cacheMu      sync.RWMutex
+	playersMu    sync.RWMutex
+	playersCache map[string][]downloader.PlayerXG90
 }
 
 func NewFyneUI(predictor *models.Predictor, dataDir string) *FyneUI {
@@ -130,16 +133,13 @@ func (f *FyneUI) setTeams(home, away *models.Team) {
 // --- CONSTRUCCIÓN DE LA UI ---
 
 func (f *FyneUI) buildMainUI() fyne.CanvasObject {
-	// 1. Selectores de equipo
 	f.homeSelector = f.createTeamSelector("Local", true)
 	f.homeSelector.onSelected = func(t *models.Team) { f.onTeamSelected() }
 	f.awaySelector = f.createTeamSelector("Visitante", false)
 	f.awaySelector.onSelected = func(t *models.Team) { f.onTeamSelected() }
 
-	// 2. Tarjeta superior
 	headerCard := container.NewPadded(f.buildHeaderCard())
 
-	// 3. Pestañas (Abajo) usando íconos integrados de theme
 	tabs := container.NewAppTabs(
 		container.NewTabItemWithIcon("1X2", theme.ConfirmIcon(), f.buildOutcomeTab()),
 		container.NewTabItemWithIcon("Corners", theme.GridIcon(), f.buildCornersTab()),
@@ -148,7 +148,12 @@ func (f *FyneUI) buildMainUI() fyne.CanvasObject {
 	)
 	tabs.SetTabLocation(container.TabLocationBottom)
 
-	return container.NewBorder(headerCard, nil, nil, nil, tabs)
+	predBtn := widget.NewButtonWithIcon("Predicción", theme.DocumentCreateIcon(), func() {
+		f.showMatchPredictionDialog()
+	})
+	predBtn.Importance = widget.HighImportance
+
+	return container.NewBorder(headerCard, container.NewPadded(predBtn), nil, nil, tabs)
 }
 
 func (f *FyneUI) buildHeaderCard() fyne.CanvasObject {
@@ -652,4 +657,193 @@ func (f *FyneUI) updateHandicapAsync(h float64) {
 			f.handicapResult.SetText(fmt.Sprintf("Local cubre: %.1f%%\nVisitante cubre: %.1f%%\nDiferencia: %.2f", pred.HomeProb*100, pred.AwayProb*100, pred.ExpectedValue))
 		})
 	}()
+}
+
+func (f *FyneUI) showMatchPredictionDialog() {
+	home, away := f.getTeams()
+	if home == nil || away == nil {
+		dialog.ShowInformation("Faltan equipos", "Selecciona primero el equipo Local y el Visitante.", f.Window)
+		return
+	}
+
+	progress := dialog.NewCustomWithoutButtons("Generando predicción...",
+		widget.NewLabel("Calculando mercado, xG y jugadores..."), f.Window)
+	progress.Show()
+
+	go func() {
+		outcome := f.Predictor.PredictOutcome(home, away)
+		corners := f.Predictor.CalculateCornerExpectation(home, away)
+		btts := f.Predictor.CalculateBTTSProbability(home, away)
+		scorers := f.topMatchScorers(home, away, outcome)
+
+		summary := formatMatchPrediction(home, away, outcome, corners, btts, scorers)
+
+		fyne.Do(func() {
+			progress.Hide()
+
+			entry := widget.NewMultiLineEntry()
+			entry.SetText(summary)
+			entry.Wrapping = fyne.TextWrapWord
+			entry.SetMinRowsVisible(9)
+
+			var copyBtn *widget.Button
+			copyBtn = widget.NewButtonWithIcon("Copiar", theme.ContentCopyIcon(), func() {
+				f.App.Clipboard().SetContent(entry.Text)
+				copyBtn.SetText("¡Copiado!")
+			})
+			copyBtn.Importance = widget.HighImportance
+
+			content := container.NewBorder(
+				nil,
+				container.NewPadded(copyBtn),
+				nil,
+				nil,
+				container.NewVScroll(entry),
+			)
+
+			d := dialog.NewCustom("Predicción", "Cerrar", content, f.Window)
+			d.Resize(fyne.NewSize(360, 420))
+			d.Show()
+		})
+	}()
+}
+
+func formatMatchPrediction(
+	home, away *models.Team,
+	outcome *models.OutcomePrediction,
+	corners *models.CornerPrediction,
+	btts *models.BTTSPrediction,
+	scorers []downloader.GoalPrediction,
+) string {
+	var sb strings.Builder
+	sb.WriteString("Predicción\n\n")
+	sb.WriteString(fmt.Sprintf("%s vs %s\n", home.Name, away.Name))
+
+	// 1. Córners: elegir línea más alta con >= 80%, si no indicar la base +7.5
+	switch {
+	case corners.Over105 >= 0.80:
+		sb.WriteString(fmt.Sprintf("✅ Córners +10.5 - %.0f%% de probabilidad\n", corners.Over105*100))
+	case corners.Over95 >= 0.80:
+		sb.WriteString(fmt.Sprintf("✅ Córners +9.5 - %.0f%% de probabilidad\n", corners.Over95*100))
+	case corners.Over85 >= 0.80:
+		sb.WriteString(fmt.Sprintf("✅ Córners +8.5 - %.0f%% de probabilidad\n", corners.Over85*100))
+	case corners.Over75 >= 0.80:
+		sb.WriteString(fmt.Sprintf("✅ Córners +7.5 - %.0f%% de probabilidad\n", corners.Over75*100))
+	default:
+		sb.WriteString(fmt.Sprintf("⚠️ Córners +7.5 - %.0f%% de probabilidad\n", corners.Over75*100))
+	}
+
+	// 2. Ambos equipos marcan (BTTS)
+	bttsPct := btts.Probability * 100
+	switch {
+	case btts.Probability >= 0.55:
+		sb.WriteString(fmt.Sprintf("✅ Ambos equipos marcan Sí ✓ - %.0f%%\n", bttsPct))
+	case btts.Probability <= 0.45:
+		sb.WriteString(fmt.Sprintf("✅ Ambos equipos marcan No ✓ - %.0f%%\n", (1.0-btts.Probability)*100))
+	default:
+		sb.WriteString(fmt.Sprintf("⚠️ Ambos equipos marcan (parejo) - %.0f%%\n", bttsPct))
+	}
+
+	// 3. Goles esperados xG
+	totalXG := outcome.HomeExpectedGoals + outcome.AwayExpectedGoals
+	xgLine := "+1.5"
+	xgIcon := "⚠️"
+	switch {
+	case totalXG >= 2.50:
+		xgLine = "+2.5"
+		xgIcon = "✅"
+	case totalXG >= 1.85:
+		xgLine = "+1.5"
+		xgIcon = "✅"
+	default:
+		xgLine = "-2.5"
+	}
+	sb.WriteString(fmt.Sprintf("%s Goles esperados xG %s (%.2f xG)\n", xgIcon, xgLine, totalXG))
+
+	// 4. Top 2 jugadores probables a anotar gol
+	if len(scorers) == 0 {
+		sb.WriteString("⚠️ Jugadores xG/90: sin datos cargados\n")
+	} else {
+		for _, s := range scorers {
+			sb.WriteString(fmt.Sprintf("✅ %s anota gol (%.0f%%)\n", s.PlayerName, s.GoalPercent))
+		}
+	}
+
+	return strings.TrimSpace(sb.String())
+}
+
+func (f *FyneUI) topMatchScorers(home, away *models.Team, outcome *models.OutcomePrediction) []downloader.GoalPrediction {
+	leagueAvg := 1.35
+	if strings.EqualFold(home.Competition, "Champions") && strings.EqualFold(away.Competition, "Champions") {
+		leagueAvg = 1.50
+	}
+
+	var all []downloader.GoalPrediction
+	collect := func(team *models.Team, teamXG float64) {
+		pool, err := f.getPlayersForTeam(team)
+		if err != nil {
+			return
+		}
+		for _, p := range downloader.FilterPlayersByTeam(pool, team.Name) {
+			pred := downloader.PredictGoal(p, &downloader.MatchContext{
+				TeamExpectedGoals: teamXG,
+				LeagueAvgTeamXG:   leagueAvg,
+			})
+			all = append(all, pred)
+		}
+	}
+
+	collect(home, outcome.HomeExpectedGoals)
+	collect(away, outcome.AwayExpectedGoals)
+
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].GoalProbability > all[j].GoalProbability
+	})
+
+	if len(all) > 2 {
+		return all[:2]
+	}
+	return all
+}
+
+func (f *FyneUI) getPlayersForTeam(team *models.Team) ([]downloader.PlayerXG90, error) {
+	// Configura LeagueID y SeasonID según la URL actual de FotMob para esa competición
+	leagueConfigs := map[string]downloader.FetchOptions{
+		"Champions":   {LeagueID: 42},
+		"LaLiga":      {LeagueID: 87},
+		"Premier":     {LeagueID: 47},
+		"Bundesliga":  {LeagueID: 54},
+		"SerieA":      {LeagueID: 55},
+		"Ligue1":      {LeagueID: 53},
+		"Liga MX":     {LeagueID: 230},
+		"Brasileirao": {LeagueID: 268},
+	}
+	opts, ok := leagueConfigs[key]
+	if !ok || opts.LeagueID <= 0 {
+		return nil, fmt.Errorf("LeagueID no configurado para %s", key)
+	}
+
+	f.playersMu.RLock()
+	cached, exists := f.playersCache[key]
+	f.playersMu.RUnlock()
+	if exists {
+		return cached, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	players, err := downloader.FetchPlayersXG90(ctx, nil, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	f.playersMu.Lock()
+	if f.playersCache == nil {
+		f.playersCache = make(map[string][]downloader.PlayerXG90)
+	}
+	f.playersCache[key] = players
+	f.playersMu.Unlock()
+
+	return players, nil
 }

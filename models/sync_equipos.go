@@ -362,6 +362,10 @@ func (p *Predictor) ReloadFromDataDir(dataDir string) error {
 
 		_ = fresh.LoadCornersData(filepath.Join(dataDir, fmt.Sprintf("team_Corners_FT_Home_%s.csv", liga)), "home")
 		_ = fresh.LoadCornersData(filepath.Join(dataDir, fmt.Sprintf("team_Corners_FT_Away_%s.csv", liga)), "away")
+
+		overallCornerPath := filepath.Join(dataDir, fmt.Sprintf("team_Corners_FT_Overall_%s.csv", liga))
+		_ = fresh.LoadCornersData(overallCornerPath, "overall")
+
 	}
 
 	p.Teams = fresh.Teams
