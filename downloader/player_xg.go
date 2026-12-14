@@ -213,6 +213,10 @@ func FetchPlayersXG90(ctx context.Context, client *http.Client, opts FetchOption
 		if name == "" {
 			continue
 		}
+		expMins := 90.0
+		if mins > 0 && item.MatchesPlayed > 0 {
+			expMins = clampXG(mins/float64(item.MatchesPlayed), 25.0, 90.0)
+		}
 
 		result = append(result, PlayerXG90{
 			PlayerID:        playerID,
@@ -222,7 +226,7 @@ func FetchPlayersXG90(ctx context.Context, client *http.Client, opts FetchOption
 			XGPer90:         xg90,
 			MinutesPlayed:   mins,
 			MatchesPlayed:   item.MatchesPlayed,
-			ExpectedMinutes: 90.0,
+			ExpectedMinutes: expMins,
 		})
 	}
 
@@ -396,19 +400,63 @@ func flattenStatEntries(blocks []fotmobStatBlockOrEntry) []fotmobStatBlockOrEntr
 	return out
 }
 
+var fotmobTeamAliases = map[string]string{
+	"manchester utd":    "manchester united",
+	"nottingham":        "nottingham forest",
+	"psg":               "paris saint germain",
+	"atl madrid":        "atletico madrid",
+	"bayern munich":     "bayern munchen",
+	"b monchengladbach": "borussia monchengladbach",
+	"dortmund":          "borussia dortmund",
+	"ath bilbao":        "athletic club",
+	"betis":             "real betis",
+	"club brugge kv":    "club brugge",
+	"inter":             "inter",
+	"ac milan":          "milan",
+	"wolves":            "wolverhampton wanderers",
+	"west ham":          "west ham united",
+	"newcastle":         "newcastle united",
+	"tottenham":         "tottenham hotspur",
+	"ipswich":           "ipswich town",
+	"leeds":             "leeds united",
+	"leicester":         "leicester city",
+	"brighton":          "brighton and hove albion",
+	"fc koln":           "1 fc koln",
+	"dep a coruna":      "deportivo la coruna",
+	"monaco":            "as monaco",
+	"lyon":              "olympique lyonnais",
+	"marseille":         "olympique marseille",
+}
+
+func normalizeFotMobTeam(name string) string {
+	r := strings.NewReplacer(
+		"á", "a", "é", "e", "í", "i", "ó", "o", "ú", "u", "ü", "u", "ñ", "n",
+		"ä", "a", "ö", "o", "ç", "c", ".", " ", "-", " ", "_", " ", "'", "",
+	)
+	norm := strings.Join(strings.Fields(r.Replace(strings.ToLower(strings.TrimSpace(name)))), " ")
+	if alias, ok := fotmobTeamAliases[norm]; ok {
+		return alias
+	}
+	return norm
+}
+
 // FilterPlayersByTeam devuelve los jugadores cuyo TeamName coincide con el equipo buscado.
 func FilterPlayersByTeam(players []PlayerXG90, teamName string) []PlayerXG90 {
-	target := strings.ToLower(strings.TrimSpace(teamName))
+	target := normalizeFotMobTeam(teamName)
 	if target == "" {
 		return nil
 	}
 	var out []PlayerXG90
 	for _, p := range players {
-		cand := strings.ToLower(strings.TrimSpace(p.TeamName))
+		cand := normalizeFotMobTeam(p.TeamName)
 		if cand == "" {
 			continue
 		}
-		if cand == target || strings.Contains(cand, target) || strings.Contains(target, cand) {
+		if cand == target {
+			out = append(out, p)
+			continue
+		}
+		if len(target) >= 6 && len(cand) >= 6 && (strings.Contains(cand, target) || strings.Contains(target, cand)) {
 			out = append(out, p)
 		}
 	}

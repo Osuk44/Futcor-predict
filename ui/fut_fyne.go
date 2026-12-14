@@ -744,28 +744,23 @@ func formatMatchPrediction(
 		sb.WriteString(fmt.Sprintf("⚠️ Ambos equipos marcan (parejo) - %.0f%%\n", bttsPct))
 	}
 
-	// 3. Goles esperados xG
+	// 3. Goles esperados xG y líneas Binomial Negativa
 	totalXG := outcome.HomeExpectedGoals + outcome.AwayExpectedGoals
-	xgLine := "+1.5"
-	xgIcon := "⚠️"
 	switch {
-	case totalXG >= 2.50:
-		xgLine = "+2.5"
-		xgIcon = "✅"
-	case totalXG >= 1.85:
-		xgLine = "+1.5"
-		xgIcon = "✅"
+	case outcome.Over25Prob >= 0.55:
+		sb.WriteString(fmt.Sprintf("✅ Goles +2.5 - %.0f%% (%.2f xG)\n", outcome.Over25Prob*100, totalXG))
+	case outcome.Over15Prob >= 0.72:
+		sb.WriteString(fmt.Sprintf("✅ Goles +1.5 - %.0f%% (%.2f xG)\n", outcome.Over15Prob*100, totalXG))
 	default:
-		xgLine = "-2.5"
+		sb.WriteString(fmt.Sprintf("⚠️ Goles esperados %.2f xG (+2.5: %.0f%%)\n", totalXG, outcome.Over25Prob*100))
 	}
-	sb.WriteString(fmt.Sprintf("%s Goles esperados xG %s (%.2f xG)\n", xgIcon, xgLine, totalXG))
 
-	// 4. Top 2 jugadores probables a anotar gol
+	// 4. Top 2 jugadores probables a anotar gol (indicando su club)
 	if len(scorers) == 0 {
 		sb.WriteString("⚠️ Jugadores xG/90: sin datos cargados\n")
 	} else {
 		for _, s := range scorers {
-			sb.WriteString(fmt.Sprintf("✅ %s anota gol (%.0f%%)\n", s.PlayerName, s.GoalPercent))
+			sb.WriteString(fmt.Sprintf("✅ %s (%s) anota gol (%.0f%%)\n", s.PlayerName, s.TeamName, s.GoalPercent))
 		}
 	}
 

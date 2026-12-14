@@ -124,7 +124,7 @@ type HandicapPrediction struct {
 	ExpectedValue float64
 }
 
-// OutcomePrediction contiene las probabilidades para 1X2 y las cuotas justas
+// OutcomePrediction contiene las probabilidades para 1X2, cuotas justas, xG y líneas Over de goles
 type OutcomePrediction struct {
 	HomeWinProb       float64
 	DrawProb          float64
@@ -134,6 +134,9 @@ type OutcomePrediction struct {
 	AwayOdds          float64
 	HomeExpectedGoals float64
 	AwayExpectedGoals float64
+	Over15Prob        float64
+	Over25Prob        float64
+	Over35Prob        float64
 }
 
 // Predictor modelo principal
@@ -788,7 +791,8 @@ func (p *Predictor) CalculateBTTSProbability(home, away *Team) *BTTSPrediction {
 	}
 }
 
-// PredictOutcome devuelve la predicción del resultado del partido
+// PredictOutcome devuelve la predicción del resultado 1X2 (doble Poisson)
+// y las líneas Over 1.5 / 2.5 / 3.5 usando Distribución Binomial Negativa.
 func (p *Predictor) PredictOutcome(home, away *Team) *OutcomePrediction {
 	if home == nil || away == nil {
 		return &OutcomePrediction{
@@ -841,6 +845,32 @@ func (p *Predictor) PredictOutcome(home, away *Team) *OutcomePrediction {
 	draw /= normSum
 	awayWin /= normSum
 
+	// Líneas de goles totales con Distribución Binomial Negativa (sobredispersión moderada)
+	var over15, over25, over35 float64
+	muTotal := homeExpected + awayExpected
+	if muTotal > 0 {
+		phi := 6.0 // Dispersión empírica calibrada para fútbol (evita inflar 0-0 en exceso)
+		varTotal := muTotal + (muTotal*muTotal)/phi
+
+		var r, pNb float64
+		if varTotal > muTotal {
+			r = (muTotal * muTotal) / (varTotal - muTotal)
+			pNb = r / (r + muTotal)
+		} else {
+			r = 200.0
+			pNb = r / (r + muTotal)
+		}
+
+		prob0 := p.negativeBinomial(0, r, pNb)
+		prob1 := p.negativeBinomial(1, r, pNb)
+		prob2 := p.negativeBinomial(2, r, pNb)
+		prob3 := p.negativeBinomial(3, r, pNb)
+
+		over15 = clampFloat(1.0-(prob0+prob1), 0.001, 0.999)
+		over25 = clampFloat(1.0-(prob0+prob1+prob2), 0.001, 0.999)
+		over35 = clampFloat(1.0-(prob0+prob1+prob2+prob3), 0.001, 0.999)
+	}
+
 	return &OutcomePrediction{
 		HomeWinProb:       homeWin,
 		DrawProb:          draw,
@@ -850,6 +880,9 @@ func (p *Predictor) PredictOutcome(home, away *Team) *OutcomePrediction {
 		AwayOdds:          1.0 / awayWin,
 		HomeExpectedGoals: homeExpected,
 		AwayExpectedGoals: awayExpected,
+		Over15Prob:        over15,
+		Over25Prob:        over25,
+		Over35Prob:        over35,
 	}
 }
 
